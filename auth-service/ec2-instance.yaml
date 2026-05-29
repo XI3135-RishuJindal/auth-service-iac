@@ -1,0 +1,704 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CloudFormation template for a single EC2 instance for the E-commerce Platform
+  (User Management Service / SVC-001). Includes VPC, subnets, security groups,
+  IAM role, KMS encryption, CloudWatch logging, and SSM access.
+  ManagedBy: ace | Project: d1cdda61-54a8-4064-9282-f98159a67d66
+
+# ─────────────────────────────────────────────
+# PARAMETERS
+# ─────────────────────────────────────────────
+Parameters:
+
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium, t3.large, m5.large]
+    Description: EC2 instance type
+
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 AMI (resolved from SSM Parameter Store)
+
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: CIDR block for the VPC
+
+  PublicSubnetCidr:
+    Type: String
+    Default: 10.0.1.0/24
+    Description: CIDR block for the public subnet
+
+  PrivateSubnetCidr:
+    Type: String
+    Default: 10.0.2.0/24
+    Description: CIDR block for the private subnet (EC2 is placed here)
+
+  KeyPairName:
+    Type: String
+    Default: ""
+    Description: >
+      (Optional) EC2 Key Pair name for SSH access. Leave blank to use
+      SSM Session Manager only (recommended).
+
+  AllowedSshCidr:
+    Type: String
+    Default: ""
+    Description: >
+      (Optional) CIDR allowed for SSH ingress. Only used when KeyPairName
+      is provided. Leave blank to disable SSH entirely.
+
+# ─────────────────────────────────────────────
+# CONDITIONS
+# ─────────────────────────────────────────────
+Conditions:
+  HasKeyPair: !Not [!Equals [!Ref KeyPairName, ""]]
+  HasSshCidr: !Not [!Equals [!Ref AllowedSshCidr, ""]]
+  EnableSsh: !And [Condition: HasKeyPair, Condition: HasSshCidr]
+  IsProd: !Equals [!Ref Environment, prod]
+
+# ─────────────────────────────────────────────
+# MAPPINGS
+# ─────────────────────────────────────────────
+Mappings:
+  InstanceConfig:
+    dev:
+      VolumeSize: 20
+      EnableDetailedMonitoring: false
+    staging:
+      VolumeSize: 30
+      EnableDetailedMonitoring: true
+    prod:
+      VolumeSize: 50
+      EnableDetailedMonitoring: true
+
+# ─────────────────────────────────────────────
+# RESOURCES
+# ─────────────────────────────────────────────
+Resources:
+
+  # ── KMS Key for EBS Encryption ──────────────
+  EbsKmsKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub "KMS key for EC2 EBS encryption - ${Environment} - SVC-001"
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowRootAccountFullAccess
+            Effect: Allow
+            Principal:
+              AWS: !Sub "arn:aws:iam::${AWS::AccountId}:root"
+            Action: "kms:*"
+            Resource: "*"
+          - Sid: AllowEC2ServiceUse
+            Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: "*"
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-svc001-ebs-kms-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: d1cdda61-54a8-4064-9282-f98159a67d66
+        - Key: Service
+          Value: SVC-001
+
+  EbsKmsKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/ecommerce-svc001-ebs-${Environment}"
+      TargetKeyId: !Ref EbsKmsKey
+
+  # ── VPC ─────────────────────────────────────
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-vpc-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: d1cdda61-54a8-4064-9282-f98159a67d66
+
+  # ── Internet Gateway ─────────────────────────
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-igw-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+
+  VpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # ── Subnets ──────────────────────────────────
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-public-subnet-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Tier
+          Value: public
+
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PrivateSubnetCidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-private-subnet-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Tier
+          Value: private
+
+  # ── Route Tables ─────────────────────────────
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-public-rt-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # NAT Gateway EIP + NAT (private subnet outbound)
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: VpcGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-nat-eip-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-nat-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-private-rt-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+
+  PrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  # ── VPC Flow Logs ────────────────────────────
+  VpcFlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/vpc/ecommerce-${Environment}/flow-logs"
+      RetentionInDays: 30
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+
+  VpcFlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "ecommerce-vpc-flowlog-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: vpc-flow-logs.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: VpcFlowLogPolicy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                Resource: !GetAtt VpcFlowLogGroup.Arn
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref VpcFlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt VpcFlowLogRole.Arn
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ── Security Group ───────────────────────────
+  InstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "ecommerce-svc001-sg-${Environment}"
+      GroupDescription: >
+        Security group for SVC-001 User Management Service EC2 instance.
+        Deny all by default; explicit ingress only.
+      VpcId: !Ref Vpc
+      # No ingress rules by default — SSM Session Manager provides shell access
+      # without opening port 22. SSH rule added conditionally below.
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Allow HTTPS outbound (SSM, ECR, CloudWatch, etc.)
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Allow HTTP outbound for package updates
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-svc001-sg-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: d1cdda61-54a8-4064-9282-f98159a67d66
+        - Key: Service
+          Value: SVC-001
+
+  # Conditional SSH ingress rule
+  SshIngressRule:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EnableSsh
+    Properties:
+      GroupId: !Ref InstanceSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref AllowedSshCidr
+      Description: !Sub "SSH access restricted to ${AllowedSshCidr}"
+
+  # ── IAM Role for EC2 ─────────────────────────
+  Ec2InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "ecommerce-svc001-ec2-role-${Environment}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # SSM Session Manager — no SSH key required
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        # CloudWatch agent
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: Svc001SecretsAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadServiceSecrets
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource:
+                  - !Sub "arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:ecommerce/svc001/*"
+              - Sid: UseEbsKmsKey
+                Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                  - kms:DescribeKey
+                Resource: !GetAtt EbsKmsKey.Arn
+              - Sid: CloudWatchLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/ecommerce/svc001/*"
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Service
+          Value: SVC-001
+
+  Ec2InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "ecommerce-svc001-ec2-profile-${Environment}"
+      Roles:
+        - !Ref Ec2InstanceRole
+
+  # ── CloudWatch Log Group ─────────────────────
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecommerce/svc001/app-${Environment}"
+      RetentionInDays: !If [IsProd, 90, 14]
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Service
+          Value: SVC-001
+
+  SystemLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecommerce/svc001/system-${Environment}"
+      RetentionInDays: !If [IsProd, 90, 14]
+      Tags:
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Service
+          Value: SVC-001
+
+  # ── EC2 Instance ─────────────────────────────
+  Ec2Instance:
+    Type: AWS::EC2::Instance
+    DependsOn:
+      - VpcGatewayAttachment
+      - NatGateway
+    Properties:
+      ImageId: !Ref AmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !If [HasKeyPair, !Ref KeyPairName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref Ec2InstanceProfile
+      SubnetId: !Ref PrivateSubnet
+      SecurityGroupIds:
+        - !Ref InstanceSecurityGroup
+      Monitoring: !If
+        - IsProd
+        - true
+        - !FindInMap [InstanceConfig, !Ref Environment, EnableDetailedMonitoring]
+      DisableApiTermination: !If [IsProd, true, false]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: !FindInMap [InstanceConfig, !Ref Environment, VolumeSize]
+            Encrypted: true
+            KmsKeyId: !Ref EbsKmsKey
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+
+          # ── System updates ──────────────────────────
+          dnf update -y
+          dnf install -y amazon-cloudwatch-agent aws-cli jq
+
+          # ── CloudWatch Agent configuration ──────────
+          cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json << 'CWCONFIG'
+          {
+            "agent": {
+              "metrics_collection_interval": 60,
+              "run_as_user": "cwagent"
+            },
+            "logs": {
+              "logs_collected": {
+                "files": {
+                  "collect_list": [
+                    {
+                      "file_path": "/var/log/messages",
+                      "log_group_name": "/ecommerce/svc001/system-${Environment}",
+                      "log_stream_name": "{instance_id}/messages",
+                      "timezone": "UTC"
+                    },
+                    {
+                      "file_path": "/var/log/secure",
+                      "log_group_name": "/ecommerce/svc001/system-${Environment}",
+                      "log_stream_name": "{instance_id}/secure",
+                      "timezone": "UTC"
+                    },
+                    {
+                      "file_path": "/opt/app/logs/*.log",
+                      "log_group_name": "/ecommerce/svc001/app-${Environment}",
+                      "log_stream_name": "{instance_id}/app",
+                      "timezone": "UTC"
+                    }
+                  ]
+                }
+              },
+              "metrics": {
+                "namespace": "EcommercePlatform/SVC001",
+                "metrics_collected": {
+                  "cpu": {
+                    "measurement": ["cpu_usage_idle", "cpu_usage_user", "cpu_usage_system"],
+                    "metrics_collection_interval": 60
+                  },
+                  "mem": {
+                    "measurement": ["mem_used_percent"],
+                    "metrics_collection_interval": 60
+                  },
+                  "disk": {
+                    "measurement": ["disk_used_percent"],
+                    "resources": ["/"],
+                    "metrics_collection_interval": 60
+                  }
+                }
+              }
+            }
+          }
+          CWCONFIG
+
+          /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl \
+            -a fetch-config \
+            -m ec2 \
+            -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json \
+            -s
+
+          # ── Application directory ────────────────────
+          mkdir -p /opt/app/logs
+          chown -R ec2-user:ec2-user /opt/app
+
+          # ── SSM Agent (pre-installed on AL2023, ensure running) ──
+          systemctl enable amazon-ssm-agent
+          systemctl start amazon-ssm-agent
+
+          # ── Signal CloudFormation success ────────────
+          /opt/aws/bin/cfn-signal -e $? \
+            --stack  ${AWS::StackName} \
+            --region ${AWS::Region} \
+            --resource Ec2Instance
+
+      CreationPolicy:
+        ResourceSignal:
+          Timeout: PT10M
+          Count: 1
+
+      Tags:
+        - Key: Name
+          Value: !Sub "ecommerce-svc001-${Environment}"
+        - Key: ManagedBy
+          Value: ace
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Project
+          Value: d1cdda61-54a8-4064-9282-f98159a67d66
+        - Key: Service
+          Value: SVC-001
+        - Key: ServiceName
+          Value: UserManagementService
+        - Key: Platform
+          Value: EcommercePlatform
+
+  # ── CloudWatch Alarms ────────────────────────
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "ecommerce-svc001-high-cpu-${Environment}"
+      AlarmDescription: "CPU utilisation > 80% for 5 minutes on SVC-001"
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref Ec2Instance
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  StatusCheckAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "ecommerce-svc001-status-check-${Environment}"
+      AlarmDescription: "EC2 status check failed on SVC-001"
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref Ec2Instance
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  MemoryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "ecommerce-svc001-high-memory-${Environment}"
+      AlarmDescription: "Memory utilisation > 85% for 5 minutes on SVC-001"
+      Namespace: EcommercePlatform/SVC001
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref Ec2Instance
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 85
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+# ─────────────────────────────────────────────
+# OUTPUTS
+# ─────────────────────────────────────────────
+Outputs:
+
+  InstanceId:
+    Description: EC2 Instance ID (SVC-001 User Management Service)
+    Value: !Ref Ec2Instance
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceId"
+
+  InstancePrivateIp:
+    Description: Private IP address of the EC2 instance
+    Value: !GetAtt Ec2Instance.PrivateIp
+    Export:
+      Name: !Sub "${AWS::StackName}-PrivateIp"
+
+  VpcId:
+    Description: VPC ID
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+
+  PrivateSubnetId:
+    Description: Private Subnet ID (EC2 placement)
+    Value: !Ref PrivateSubnet
+    Export:
+      Name: !Sub "${AWS::StackName}-PrivateSubnetId"
+
+  PublicSubnetId:
+    Description: Public Subnet ID (NAT Gateway / Load Balancer placement)
+    Value: !Ref PublicSubnet
+    Export:
+      Name: !Sub "${AWS::StackName}-PublicSubnetId"
+
+  SecurityGroupId:
+    Description: Security Group ID for SVC-001
+    Value: !Ref InstanceSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-SecurityGroupId"
+
+  Ec2RoleArn:
+    Description: IAM Role ARN for the EC2 instance
+    Value: !GetAtt Ec2InstanceRole.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-Ec2RoleArn"
+
+  EbsKmsKeyArn:
+    Description: KMS Key ARN used for EBS encryption
+    Value: !GetAtt EbsKmsKey.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-EbsKmsKeyArn"
+
+  AppLogGroupName:
+    Description: CloudWatch Log Group for application logs
+    Value: !Ref AppLogGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-AppLogGroup"
+
+  SsmConnectCommand:
+    Description: >
+      AWS CLI command to connect to the instance via SSM Session Manager
+      (no SSH key or open port 22 required)
+    Value: !Sub "aws ssm start-session --target ${Ec2Instance} --region ${AWS::Region}"
